@@ -65,6 +65,15 @@ def chunk_ranges(frames, prefix_tokens, context=CONTEXT):
     return [(start, min(start + size, frames)) for start in range(0, frames, size)]
 
 
+def _gfx90c_prefill_chunk(device, length, masked):
+    # gfx90c scanout shares the iGPU. Multi-token prefill launches stall flips;
+    # one token matches the decode step that keeps the desktop alive.
+    if masked or length <= 1:
+        return length
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    return 1 if arch == "gfx90c" else length
+
+
 class YuE2Tokenizer:
     def __init__(self, embedding_directory=None, tokenizer_data={}):
         data = tokenizer_data["yue2_tokenizer_json"]
@@ -160,9 +169,22 @@ class YuE2TEModel(torch.nn.Module):
                 mask[index, :length - len(prefix)] = 0
             positions = mask[:, :length].cumsum(-1).sub_(1).clamp_min_(0)
         cache = self.model.init_kv_cache(len(prefixes), capacity, self.execution_device, dtype)
-        output = self.model(ids, attention_mask=mask[:, :length] if mask is not None else None,
-                            position_ids=positions, past_key_values=cache, dtype=dtype)
-        return self.model.lm_head(output[0][:, -1]), output[2], mask
+        chunk = _gfx90c_prefill_chunk(self.execution_device, length, mask is not None)
+        progress = comfy.utils.ProgressBar(length) if chunk < length else None
+        output = None
+        for start in range(0, length, chunk):
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            end = min(start + chunk, length)
+            output = self.model(ids[:, start:end],
+                                attention_mask=mask[:, :end] if mask is not None else None,
+                                position_ids=positions[:, start:end] if positions is not None else None,
+                                past_key_values=cache, dtype=dtype)
+            cache = output[2]
+            if progress is not None:
+                progress.update_absolute(end)
+                # Finish this token before the next launch so the compositor can scan out.
+                torch.cuda.synchronize()
+        return self.model.lm_head(output[0][:, -1]), cache, mask
 
     def _generate(self, prefix, seed, max_tokens, phase, dtype, negative=None, cfg_scale=1.0, legacy_off=False, **sampling):
         if max(len(prefix), len(negative or [])) + max_tokens > self.config.max_position_embeddings:

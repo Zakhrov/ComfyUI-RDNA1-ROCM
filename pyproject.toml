@@ -10,9 +10,9 @@ homepage = "https://www.comfy.org/"
 repository = "https://github.com/comfyanonymous/ComfyUI"
 documentation = "https://docs.comfy.org/"
 
-# pip has no equivalent: set COMFY_HIP_ARCHS=gfx1010 in the environment instead.
+# pip has no equivalent: set COMFY_HIP_ARCHS=gfx1010;gfx90c in the environment instead.
 [tool.uv.extra-build-variables]
-comfy-kitchen = { COMFY_HIP_ARCHS = "gfx1010" }
+comfy-kitchen = { COMFY_HIP_ARCHS = "gfx1010;gfx90c" }
 
 [tool.ruff]
 lint.select = [

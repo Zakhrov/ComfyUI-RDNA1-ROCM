@@ -58,10 +58,10 @@ uv run main.py --disable-dynamic-vram --use-ck-attention
   (CUTLASS, flash-attention) are only read by its CUDA backend.
 - The build runs in an isolated environment that cannot see the GPU. uv takes the target
   from `[tool.uv.extra-build-variables]` in `pyproject.toml`; with pip, set it yourself:
-  `COMFY_HIP_ARCHS=gfx1010 pip install -r requirements.txt`.
+  `COMFY_HIP_ARCHS=gfx1010;gfx90c pip install -r requirements.txt`.
 - After pulling, run `git submodule update` to move comfy-kitchen to the recorded commit.
   If its native sources (`.hip`, `.cpp`, `.h`) changed, rebuild incrementally from
-  `comfy-kitchen/`: `COMFY_HIP_ARCHS=gfx1010 ../.venv/bin/python setup.py build_ext --inplace`.
+  `comfy-kitchen/`: `COMFY_HIP_ARCHS="gfx1010;gfx90c" ../.venv/bin/python setup.py build_ext --inplace`.
   Python changes need no rebuild.
 
 ### Changes from upstream

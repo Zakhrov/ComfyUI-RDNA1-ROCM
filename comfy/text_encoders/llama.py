@@ -820,9 +820,14 @@ class Attention(nn.Module):
                 output = comfy_kitchen.flash_attention_decode(xq, fixed_cache.key, fixed_cache.value, fixed_cache.seqlen)
                 return self.o_proj(output.view(batch_size, seq_length, self.inner_size)), fixed_cache
 
+            index = fixed_cache.index
             if attention_mask is None or attention_mask.ndim < 4:
-                fixed_cache.key[:, :seq_length].copy_(xk)
-                fixed_cache.value[:, :seq_length].copy_(xv)
+                fixed_cache.key[:, index:index + seq_length].copy_(xk)
+                fixed_cache.value[:, index:index + seq_length].copy_(xv)
+                if index > 0:
+                    # Continued prefill attends the filled cache, not just this chunk.
+                    xk = fixed_cache.key[:, :index + seq_length].to(dtype=xk.dtype)
+                    xv = fixed_cache.value[:, :index + seq_length].to(dtype=xv.dtype)
             else:
                 valid = attention_mask[:, 0, -1, -seq_length:] == 0
                 indices = torch.arange(seq_length, device=xk.device).expand(batch_size, -1)
@@ -1112,6 +1117,7 @@ class Llama2_(nn.Module):
         spec_decode = fixed_kv and any(isinstance(kv, FixedKVState) for kv in past_key_values) and 2 <= seq_len <= SPEC_ROWS and past_len > 0 and attention_mask is None
         if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
             causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
+            causal_mask = causal_mask[past_len:]
             if mask is not None:
                 mask += causal_mask
             else:
