@@ -28,7 +28,81 @@ import platform
 import weakref
 import gc
 import os
+import shutil
+import subprocess
 from contextlib import contextmanager, nullcontext
+
+# Before comfy.quant_ops (and kitchen) touch CUDA: gfx90c shares CUs with the
+# display, so HSA_CU_MASK must be set before the first torch.cuda call.
+def _probe_visible_gfx90c_cus():
+    """CU count for the first HIP-visible gfx90c, via rocminfo (does not init CUDA)."""
+    try:
+        rocminfo = shutil.which("rocminfo")
+        if rocminfo is None:
+            return 0
+        out = subprocess.check_output([rocminfo], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        return 0
+    visible = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    want = 0
+    if visible not in (None, "", "all"):
+        try:
+            want = int(str(visible).split(",")[0].strip())
+        except ValueError:
+            want = 0
+    gpu_i = -1
+    arch = None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Name:"):
+            name = s.split(":", 1)[1].strip()
+            if name.startswith("gfx"):
+                gpu_i += 1
+                arch = name.split(":", 1)[0]
+        elif arch is not None and s.startswith("Compute Unit:"):
+            try:
+                cus = int(s.split(":", 1)[1].strip().split("(")[0].strip())
+            except ValueError:
+                cus = 0
+            if gpu_i == want and arch == "gfx90c" and cus > 0:
+                return cus
+            arch = None
+    return 0
+
+
+def _tune_gfx90c_display_sharing():
+    """Keep the Renoir/Cezanne APU's compositor responsive under HIP compute.
+
+    gfx90c shares its CUs with scanout. Filling every CU with long kernels freezes
+    the display. Before CUDA/HSA init, leave one CU free (HSA_CU_MASK) and keep
+    the queue/launch side quiet unless the user already set the env vars.
+    """
+    if not getattr(torch.version, "hip", None):
+        return
+    if os.environ.get("COMFYUI_DISABLE_GFX90C_DISPLAY_TUNE") == "1":
+        return
+    if torch.cuda.is_initialized():
+        return
+    cus = _probe_visible_gfx90c_cus()
+    if cus < 2:
+        return
+    if "HSA_CU_MASK" not in os.environ:
+        # Drop the highest CU; HSA sees the remapped HIP device as agent 0.
+        mask = (1 << (cus - 1)) - 1
+        os.environ["HSA_CU_MASK"] = f"0:0x{mask:X}"
+        logging.info("gfx90c display share: HSA_CU_MASK=%s (%d/%d CUs for compute).",
+                     os.environ["HSA_CU_MASK"], cus - 1, cus)
+    if "AMD_SERIALIZE_KERNEL" not in os.environ:
+        # Mild barrier between launches so the CP can schedule graphics.
+        os.environ["AMD_SERIALIZE_KERNEL"] = "1"
+        logging.info("gfx90c display share: AMD_SERIALIZE_KERNEL=1.")
+    if "GPU_MAX_HW_QUEUES" not in os.environ:
+        os.environ["GPU_MAX_HW_QUEUES"] = "1"
+        logging.info("gfx90c display share: GPU_MAX_HW_QUEUES=1.")
+
+
+_tune_gfx90c_display_sharing()
+
 import comfy.memory_management
 import comfy.system_memory
 import comfy.utils
@@ -888,6 +962,16 @@ if WINDOWS:
     EXTRA_RESERVED_VRAM = 600 * 1024 * 1024 #Windows is higher because of the shared vram issue
     if total_vram > (15 * 1024):  # more extra reserved vram on 16GB+ cards
         EXTRA_RESERVED_VRAM += 100 * 1024 * 1024
+
+try:
+    if is_amd() and args.reserve_vram is None:
+        _gfx90c_arch = torch.cuda.get_device_properties(get_torch_device()).gcnArchName.split(":")[0]
+        if _gfx90c_arch == "gfx90c":
+            # Same class of problem as Windows shared VRAM: the APU's small carve-out
+            # also feeds the compositor. Keep more headroom than a discrete card.
+            EXTRA_RESERVED_VRAM = max(EXTRA_RESERVED_VRAM, 600 * 1024 * 1024)
+except Exception:
+    pass
 
 if args.reserve_vram is not None:
     EXTRA_RESERVED_VRAM = args.reserve_vram * 1024 * 1024 * 1024
