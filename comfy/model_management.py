@@ -30,6 +30,7 @@ import gc
 import os
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager, nullcontext
 
 # Before comfy.quant_ops (and kitchen) touch CUDA: gfx90c shares CUs with the
@@ -102,6 +103,75 @@ def _tune_gfx90c_display_sharing():
 
 
 _tune_gfx90c_display_sharing()
+
+
+def _visible_hip_gpu_arches():
+    """gfx names for HIP-visible GPUs, via rocminfo (does not init CUDA)."""
+    try:
+        rocminfo = shutil.which("rocminfo")
+        if rocminfo is None:
+            return []
+        out = subprocess.check_output([rocminfo], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        return []
+    arches = []
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Name:"):
+            name = s.split(":", 1)[1].strip()
+            if name.startswith("gfx"):
+                arches.append(name.split(":", 1)[0])
+    visible = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if visible in (None, "", "all"):
+        return arches
+    selected = []
+    for part in str(visible).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            idx = int(part)
+        except ValueError:
+            continue
+        if 0 <= idx < len(arches):
+            selected.append(arches[idx])
+    return selected
+
+
+def _tune_gfx1010_sdma():
+    """Keep Navi 10 from hanging the SDMA rings under HIP copies.
+
+    gfx1010 has repeatedly timed out on sdma0 during ComfyUI model loads, and a
+    failed GPU reset takes the machine down. Before CUDA/HSA init, keep a single
+    hardware queue unless the user already set the env var.
+    """
+    if not getattr(torch.version, "hip", None):
+        return
+    if os.environ.get("COMFYUI_DISABLE_GFX1010_SDMA_TUNE") == "1":
+        return
+    if torch.cuda.is_initialized():
+        return
+    if "gfx1010" not in _visible_hip_gpu_arches():
+        return
+    if "GPU_MAX_HW_QUEUES" not in os.environ:
+        os.environ["GPU_MAX_HW_QUEUES"] = "1"
+        logging.info("gfx1010 SDMA tune: GPU_MAX_HW_QUEUES=1.")
+
+
+_tune_gfx1010_sdma()
+
+
+def _tune_smartshift():
+    """Leave SDMA off before HIP starts unless the user already set it."""
+    if not args.smartshift:
+        return
+    if getattr(torch.version, "hip", None) and not torch.cuda.is_initialized() and "HSA_ENABLE_SDMA" not in os.environ:
+        os.environ["HSA_ENABLE_SDMA"] = "0"
+        logging.info("smartshift: HSA_ENABLE_SDMA=0.")
+    logging.info("smartshift: TTM VRAM reads, bursty compute and PCIe copies.")
+
+
+_tune_smartshift()
 
 import comfy.memory_management
 import comfy.system_memory
@@ -368,6 +438,121 @@ def cuda_device_context(device):
         if prev is not None:
             torch.cuda.set_device(prev)
 
+# Game-like bursts: ~100 ms of queued work, then a short idle so SmartShift and
+# the PCIe/MSI path can settle. Copy bursts are capped so weight streams do not
+# keep the bus busy for a whole model load.
+_SMARTSHIFT_BURST_S = 0.10
+_SMARTSHIFT_IDLE_S = 0.008
+_SMARTSHIFT_COPY_BURST = 64 * 1024 * 1024
+_smartshift_burst_start = 0.0
+_smartshift_copy_bytes = 0
+_smartshift_drm_mem = {}
+
+
+def _cuda_device_index(dev):
+    if isinstance(dev, torch.device):
+        if dev.index is not None:
+            return dev.index
+        return torch.cuda.current_device()
+    if isinstance(dev, int):
+        return dev
+    return torch.cuda.current_device()
+
+
+def _drm_card_device_dir(pci_domain, pci_bus, pci_device):
+    pci = "{:04x}:{:02x}:{:02x}.0".format(pci_domain, pci_bus, pci_device)
+    drm_dir = "/sys/bus/pci/devices/{}/drm".format(pci)
+    try:
+        names = os.listdir(drm_dir)
+    except OSError:
+        return None
+    for name in names:
+        if name.startswith("card") and name[4:].isdigit():
+            return "/sys/class/drm/{}/device".format(name)
+    return None
+
+
+def _read_sysfs_int(path):
+    with open(path, "r") as f:
+        return int(f.read().strip())
+
+
+def _smartshift_ttm_paths(dev):
+    idx = _cuda_device_index(dev)
+    cached = _smartshift_drm_mem.get(idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(idx)
+    card = _drm_card_device_dir(props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
+    if card is None:
+        _smartshift_drm_mem[idx] = False
+        return False
+    # Discrete cards report the pool ComfyUI uses as VRAM. The Renoir APU's HIP
+    # total matches GTT, not the small VRAM carve-out that feeds the display.
+    pool = "gtt" if props.is_integrated else "vram"
+    paths = (os.path.join(card, "mem_info_{}_used".format(pool)),
+             os.path.join(card, "mem_info_{}_total".format(pool)))
+    _smartshift_drm_mem[idx] = paths
+    return paths
+
+
+def _smartshift_ttm_usage(dev):
+    if not args.smartshift:
+        return None
+    paths = _smartshift_ttm_paths(dev)
+    if not paths:
+        return None
+    try:
+        return _read_sysfs_int(paths[0]), _read_sysfs_int(paths[1])
+    except (OSError, ValueError):
+        return None
+
+
+def _cuda_device_mem_info(dev):
+    ttm = _smartshift_ttm_usage(dev)
+    if ttm is not None:
+        used, total = ttm
+        return max(0, total - used), total
+    return torch.cuda.mem_get_info(dev)
+
+
+def smartshift_yield():
+    if not args.smartshift or cpu_mode():
+        return
+    if torch.compiler.is_compiling():
+        return
+    if torch.cuda.is_available() and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        return
+    global _smartshift_burst_start
+    now = time.monotonic()
+    if _smartshift_burst_start == 0.0:
+        _smartshift_burst_start = now
+        return
+    if now - _smartshift_burst_start < _SMARTSHIFT_BURST_S:
+        return
+    synchronize()
+    time.sleep(_SMARTSHIFT_IDLE_S)
+    _smartshift_burst_start = time.monotonic()
+
+
+def _smartshift_after_copy(src, dest):
+    if not args.smartshift:
+        return
+    src_dev = getattr(src, "device", None)
+    dest_dev = getattr(dest, "device", None)
+    if src_dev is None or dest_dev is None or src_dev == dest_dev:
+        return
+    global _smartshift_copy_bytes, _smartshift_burst_start
+    nbytes = src.nbytes if hasattr(src, "nbytes") else src.numel() * src.element_size()
+    _smartshift_copy_bytes += nbytes
+    if _smartshift_copy_bytes < _SMARTSHIFT_COPY_BURST:
+        return
+    _smartshift_copy_bytes = 0
+    synchronize()
+    time.sleep(_SMARTSHIFT_IDLE_S)
+    _smartshift_burst_start = time.monotonic()
+
+
 def get_total_memory(dev=None, torch_total_too=False):
     if dev is None:
         dev = get_torch_device()
@@ -397,7 +582,7 @@ def get_total_memory(dev=None, torch_total_too=False):
         else:
             stats = torch.cuda.memory_stats(dev)
             mem_reserved = stats['reserved_bytes.all.current']
-            _, mem_total_cuda = torch.cuda.mem_get_info(dev)
+            _, mem_total_cuda = _cuda_device_mem_info(dev)
             mem_total_torch = mem_reserved
             mem_total = mem_total_cuda
 
@@ -487,6 +672,17 @@ def is_amd():
         if torch.version.hip:
             return True
     return False
+
+
+def _amd_gcn_arch(device=None):
+    if not is_amd():
+        return ""
+    if device is None:
+        device = get_torch_device()
+    try:
+        return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    except Exception:
+        return ""
 
 def cuda_version_warning():
     if not is_nvidia():
@@ -1478,6 +1674,10 @@ else:
     #  Enable by default on Nvidia and AMD
     if is_nvidia() or is_amd():
         NUM_STREAMS = 2
+    # gfx1010 SDMA rings have hung under concurrent async weight copies.
+    if NUM_STREAMS > 0 and _amd_gcn_arch() == "gfx1010" and os.environ.get("COMFYUI_DISABLE_GFX1010_SDMA_TUNE") != "1":
+        NUM_STREAMS = 0
+        logging.info("gfx1010 SDMA tune: async weight offloading disabled. Pass --async-offload to override.")
 
 if args.disable_async_offload:
     NUM_STREAMS = 0
@@ -1722,13 +1922,19 @@ def cast_to_gathered(tensors, r, non_blocking=False, stream=None, r2=None):
             if tensor is None:
                 continue
             if comfy.memory_management.read_tensor_file_slice_into(tensor, dest_view, stream=stream, destination2=dest2_view):
+                if dest_view is not None:
+                    _smartshift_after_copy(tensor, dest_view)
+                elif dest2_view is not None:
+                    _smartshift_after_copy(tensor, dest2_view)
                 continue
             storage = tensor._qdata.untyped_storage() if isinstance(tensor, comfy.quant_ops.QuantizedTensor) else tensor.untyped_storage()
             mark_mmap_dirty(storage)
             if dest_view is not None:
                 dest_view.copy_(tensor, non_blocking=non_blocking)
+                _smartshift_after_copy(tensor, dest_view)
             if dest2_view is not None:
                 dest2_view.copy_(tensor if dest_view is None else dest_view, non_blocking=non_blocking)
+                _smartshift_after_copy(tensor if dest_view is None else dest_view, dest2_view)
 
 
 def cast_to(weight, dtype=None, device=None, non_blocking=False, copy=False, stream=None, r=None):
@@ -1753,10 +1959,12 @@ def cast_to(weight, dtype=None, device=None, non_blocking=False, copy=False, str
             if r is None:
                 r = torch.empty_like(weight, dtype=dtype, device=device)
             r.copy_(weight, non_blocking=non_blocking)
+            _smartshift_after_copy(weight, r)
     else:
         if r is None:
             r = torch.empty_like(weight, dtype=dtype, device=device)
         r.copy_(weight, non_blocking=non_blocking)
+        _smartshift_after_copy(weight, r)
     return r
 
 def cast_to_device(tensor, device, dtype, copy=False):
@@ -1793,6 +2001,10 @@ DISABLE_PINNED_MEMORY = args.disable_pinned_memory
 if not DISABLE_PINNED_MEMORY and is_integrated_gpu():
     # Integrated GPU VRAM is carved out of system RAM, so pinning host memory only takes RAM from the GPU.
     DISABLE_PINNED_MEMORY = True
+if not DISABLE_PINNED_MEMORY and _amd_gcn_arch() == "gfx1010" and os.environ.get("COMFYUI_DISABLE_GFX1010_SDMA_TUNE") != "1":
+    # Pinned host copies go through SDMA; large pinned transfers have hung gfx1010.
+    DISABLE_PINNED_MEMORY = True
+    logging.info("gfx1010 SDMA tune: pinned memory disabled.")
 
 if not DISABLE_PINNED_MEMORY:
     if is_nvidia() or is_amd():
@@ -2054,7 +2266,7 @@ def get_free_memory(dev=None, torch_free_too=False):
             stats = torch.cuda.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
-            mem_free_cuda, _ = torch.cuda.mem_get_info(dev)
+            mem_free_cuda, _ = _cuda_device_mem_info(dev)
             mem_free_torch = mem_reserved - mem_active
             mem_free_total = mem_free_cuda + mem_free_torch
 
@@ -2416,3 +2628,4 @@ def throw_exception_if_processing_interrupted():
         if interrupt_processing:
             interrupt_processing = False
             raise InterruptProcessingException()
+    smartshift_yield()

@@ -207,6 +207,7 @@ parser.add_argument("--fast", nargs="*", type=PerformanceFeature, help="Enable s
 parser.add_argument("--debug-hang", action="store_true", help="Enable stack trace dumps on Ctrl-C for debugging hangs.")
 
 parser.add_argument("--disable-pinned-memory", action="store_true", help="Disable pinned memory use.")
+parser.add_argument("--smartshift", action="store_true", help="Pace GPU work for AMD SmartShift laptops (Dell G5 15 SE / Navi 10). Reads VRAM from DRM TTM instead of SMU-facing queries, disables SDMA when unset, and inserts short idle gaps so compute and PCIe copies are bursty rather than saturated.")
 
 parser.add_argument("--mmap-torch-files", action="store_true", help="Use mmap when loading ckpt/pt files.")
 parser.add_argument("--disable-mmap", action="store_true", help="Don't use mmap when loading safetensors.")

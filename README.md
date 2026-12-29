@@ -111,6 +111,9 @@ upstream's torch ops.
   and control LoRA layers use the same linear and conv paths.
 - **Uploads** (`folder_paths.py`): `text/xsl` and `text/x-xslt` are added to the blocked
   content types, as some distributions map `.xsl` to them.
+- **SmartShift** (`--smartshift`): on the Dell G5 15 SE the Navi 10 SMU shares PCIe with
+  CPU, fan and power control. The flag reads VRAM from DRM TTM, leaves SDMA off when
+  unset, and inserts short idle gaps so sampling and weight copies stay bursty.
 
 ### Results
 
