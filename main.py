@@ -79,8 +79,9 @@ if __name__ == "__main__" and args.debug_hang:
 import comfy_aimdo.control
 
 comfy_aimdo.control.disable_unusable_vmm()
+hip_gem_va_available = comfy_aimdo.control.hip_gem_va_available()
 
-if enables_dynamic_vram():
+if enables_dynamic_vram() and hip_gem_va_available:
     simple_vram_headroom = None if args.reserve_vram is None else int(args.reserve_vram * 1024 ** 3)
     comfy_aimdo.control.init(simple_vram_headroom=simple_vram_headroom, nvml_pressure=not args.disable_nvml_pressure)
 
@@ -294,7 +295,10 @@ def dynamic_vram_supported():
     return False
 
 
-if args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supported()):
+if not hip_gem_va_available:
+    if args.enable_dynamic_vram or enables_dynamic_vram():
+        logging.warning("AMD GPU GEM_VA is unavailable. DynamicVRAM support disabled. Falling back to legacy ModelPatcher.")
+elif args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supported()):
     if (not args.enable_dynamic_vram) and (comfy.model_management.torch_version_numeric < (2, 8)):
         logging.warning("Unsupported Pytorch detected. DynamicVRAM support requires Pytorch version 2.8 or later (2.12+ is recommended). Falling back to legacy ModelPatcher. VRAM estimates may be unreliable especially on Windows")
     else:
